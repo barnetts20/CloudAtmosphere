@@ -33,6 +33,8 @@ static TAutoConsoleVariable<int32> CVarAtmosphereMarchAblate(
 	TEXT("1024 the flow column read twice (likewise)\n")
 	TEXT("2048 the cloud shadow read walking every cascade (R1a's walk; P1f reads only the levels that reach the result)\n")
 	TEXT("4096 nothing (the sweep's control: a nonzero value alone)\n")
+	TEXT("8192 stage RS4's footprint level of detail off: every cloud shadow level the camera's windows hold is read (A/B)\n")
+	TEXT("16384 stage RS4's light pivot off: each cloud shadow level read along the light it was baked with (A/B)\n")
 	TEXT("0 (default): the march as it is. CloudAtmosphere.MarchSweep steps through them."),
 	ECVF_RenderThreadSafe);
 

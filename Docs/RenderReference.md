@@ -129,6 +129,10 @@ Each step takes one sample, jittered within the step: `t + s/2 + min((ξ - 0.5) 
 - **Gate.** A sample is shaded if it is above the planet radius or in a cloud segment: the surface bounds the air, not the deck. Below the surface, air density is the field's (`Field_AirDensity`: zero for the slab, held at the surface density for the deep deck).
 - **Field read.** `Field_Sample(…, LocalPos, StepHalfHeight, F)`, where `StepHalfHeight` is the step's radial half-extent in atmosphere fractions, which the field integrates its profile across. The detail fade (`DetailFadeNear`/`DetailFadeFar`) and the pixel footprint are set per sample from its own jittered distance, in planet radii.
 
+- **Stage RS1, the step's footprint.** The pixel footprint the field's mips are chosen by is at least `StepFootprint` × the step's length (a tap's, when tapped), in planet radii: detail finer than a step is read as its mean instead of drawn at one jittered point of it. 0 is the pixel's alone, the march as before.
+- **Stage RS3, the noise's prefilter.** With `Sampling.NoisePrefilter` above 0, the structure noise's spread the mip removed (`TR_PrefilterSpread`: NoisePrefilter × 2^(Lod − the coarsest mip), from 0.01) is integrated out: the density chain (shape, threshold, the step's profile mean, `TR_StepMeanDensity`) is evaluated at the read noise and ±√3 spreads and weighted 4/6, 1/6, 1/6. Shared by the march and the bake. 0 is the field as before.
+- **Stage RS1, taps.** A coarse cloud step (not an entry-refinement substep) reads the field at `StepTaps` points along its run, `Pos + s (k + ½) / K` plus the step's own jitter over a tap, each one-sided at the terminus as the step's sample is, each at its own distance's detail fade and footprint and its own radial half-extent. Density is the taps' mean; material, pressure and depth below the base their density-weighted mean (the first tap's where all are clear). The light, the air and the representative depth stay at the step's one sample. 1 is one read, bit for bit the march before.
+
 ### Lighting per sample
 
 `Atmo_LightMarch` reads, it does not march:
@@ -309,6 +313,9 @@ Inverted: each texel stores the four depths along its light ray at which fixed o
 
 `AtmoShadow_ReadTau`: zero outside the cull sphere on its lit side. Otherwise each level's disc coordinate and depth (`AtmoShadow_LevelCoords`, in that level's basis) feed `AtmoShadow_TauSlice`, which reconstructs four texels' optical depth and blends them bilinearly. `AtmoShadow_TauFromNodes` is piecewise linear and monotone: below the entry node the first rate runs back to zero, past the last node the final rate continues up to the caller's ceiling. Levels are walked outermost inward; a finer level replaces the result where its square support contains the point, blending from `ATMO_SHADOW_NEAR_BLEND` (0.75) of its half-width to its edge.
 
+- **Stage RS4, the light's pivot.** Each level is read in the light it was baked with, and levels bake frames apart, so under a turning light each would hold its shadows where an older sun put them and step them on at each rebake (worst at sunrise and sunset, and at a fast clock). A point below the deck's middle is read behind its pivot: `LocalPos + (L − LevelL) d`, d the distance along the current light to the deck's middle (`AtmoShadowFrame::PivotRadius`, CloudBase + ½ CloudThickness; whole below the lowest base, `PivotBase`, easing to 0 at the middle; none on the deep deck). The level's ray through that point crosses the deck where the current light's does, so the shadows follow the sun between bakes (`AtmoShadow_PivotDistance`, `AtmoShadow_LevelLookup`). Ablate bit 16384 turns it off.
+- **Stage RS4, the footprint's level of detail.** With a view set (`AtmoShadow_SetView`: the march's camera and pixel angle), a finer level's share also falls with distance, from all where the level outside it has a texel of 2 pixel footprints or more to none at 1 (`ATMO_SHADOW_LOD_START`, `ATMO_SHADOW_LOD_END`; `AtmoShadow_FinerUse`), and a level with no share is not read. From orbit only level 0 is read: the camera's windows, projected wherever the camera falls along the light and hopping as they follow it, no longer flicker across the disc. The deck and geometry (`AtmoShadow_SurfaceOptDepthWith`, the march's reader) both take it. Ablate bit 8192 turns it off.
+
 ### Baking
 
 One dispatch per level in `LevelMask`, one thread per texel (`AtmoBake_Texel`):
@@ -353,6 +360,8 @@ out.rgb = atmosphere.rgb · View.PreExposure + scene.rgb · (Tint.r, atmosphere.
 ```
 
 The march's light is unexposed; scene colour carries the view's pre-exposure. There is no spatial filter: a pixel without settled history already holds the bilinear fill. Under a debug view the composite takes alpha alone, which the debug target writes as 0, so the view is opaque. The result returns as the pass's output, or is copied into `OverrideOutput` when one is given with a matching format.
+
+**Stage RS2:** after the composite, the resolved colour (or the debug target) and tint are recorded for the view and graph, and `CloudAtmosphere_GetViewOutput` returns them to later passes in the same graph (content drawn after the upscaler that should sit behind the atmosphere).
 
 The pass returns scene colour untouched when: no frame has arrived, the params are not usable, scene colour or scene depth is missing, a cloud resource handle is missing (clouds), the table or blue noise handle is missing, the view is a reflection capture, a planar reflection or not perspective, the feature level is below SM5, or the view rect is empty.
 
@@ -451,6 +460,8 @@ Overridable with `#ifndef` unless listed as plain defines above; `MaxHistoryWeig
 | `ChordSpread` | Cloud: higher allows longer steps from far cameras. Air: redistributes `AtmosphereSteps` without changing the count. |
 | `AtmosphereSteps` | Air steps per ray. Each air sample also reads the shadow map and the table, and a coarse column where it is shadowed. |
 | `OctaveCount` | One exponential per octave per cloud sample. |
+| `StepTaps` (stage RS1) | Field reads per coarse cloud step: each one more costs about one field read (the column, both noise layers' two phases, the profile), not the light's reads. Entry substeps take one. |
+| `StepFootprint` (stage RS1) | No cost: coarser mips, and past the detail's last useful mip its fetch is skipped. |
 | `ShadowResolution` | Bake texels per level, its square; memory 8 bytes per texel per slice, 3 slices (24 MB at 1024, 2 MB per slice at 512). Each texel marches up to 256 steps of 4 field samples. |
 | `ShadowLevelsPerFrame` | Levels baked per frame, each with a slice copy for its history. |
 | `ShadowTemporalSmoothing` | No cost. |

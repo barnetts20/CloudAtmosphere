@@ -61,6 +61,8 @@ BEGIN_SHADER_PARAMETER_STRUCT(FAtmosphereCommonParameters, )
 	SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 	SHADER_PARAMETER(FMatrix44f, RayViewToClip)
 	SHADER_PARAMETER(float, LatticeGrowth)
+	SHADER_PARAMETER(float, StepFootprint)   // Stage RS1
+	SHADER_PARAMETER(float, StepTaps)        // Stage RS1
 
 	SHADER_PARAMETER(FVector3f, PlanetOffset)
 	SHADER_PARAMETER(FVector4f, PlanetRotation)
@@ -500,6 +502,63 @@ FAtmosphereViewExtension::FAtmosphereViewExtension(const FAutoRegister& AutoRegi
 {
 }
 
+// -- Stage RS2: the per-view output, for passes later in the graph --------------
+
+namespace CloudAtmosphereViewOutputs
+{
+	struct FEntry
+	{
+		const FRDGBuilder* Graph = nullptr;
+		const FSceneView* View = nullptr;
+		uint64 Frame = 0;
+		FRDGTextureRef Color = nullptr;
+		FRDGTextureRef Tint = nullptr;
+		FIntRect Rect;
+	};
+
+	/** Render thread only. Entries live for the graph they were made in: an RDG texture is
+	 *  only valid there, so a lookup matches the graph, the view and the frame. */
+	TArray<FEntry>& Entries()
+	{
+		static TArray<FEntry> List;
+		return List;
+	}
+
+	void Publish(FRDGBuilder& GraphBuilder, const FSceneView& View, FRDGTextureRef Color, FRDGTextureRef Tint, const FIntRect& Rect)
+	{
+		check(IsInRenderingThread());
+		TArray<FEntry>& List = Entries();
+		List.RemoveAll([](const FEntry& E) { return E.Frame != GFrameCounterRenderThread; });
+		List.RemoveAll([&](const FEntry& E) { return E.Graph == &GraphBuilder && E.View == &View; });
+
+		FEntry E;
+		E.Graph = &GraphBuilder;
+		E.View = &View;
+		E.Frame = GFrameCounterRenderThread;
+		E.Color = Color;
+		E.Tint = Tint;
+		E.Rect = Rect;
+		List.Add(E);
+	}
+}
+
+bool CloudAtmosphere_GetViewOutput(const FRDGBuilder& GraphBuilder, const FSceneView& View,
+	FRDGTextureRef& OutColor, FRDGTextureRef& OutTint, FIntRect& OutRect)
+{
+	check(IsInRenderingThread());
+	for (const CloudAtmosphereViewOutputs::FEntry& E : CloudAtmosphereViewOutputs::Entries())
+	{
+		if (E.Graph == &GraphBuilder && E.View == &View && E.Frame == GFrameCounterRenderThread && E.Color && E.Tint)
+		{
+			OutColor = E.Color;
+			OutTint = E.Tint;
+			OutRect = E.Rect;
+			return true;
+		}
+	}
+	return false;
+}
+
 void FAtmosphereViewExtension::SetFrame_GameThread(const FAtmosphereMarchParams& InMarch)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FAtmosphereViewExtension::SetFrame_GameThread);
@@ -622,6 +681,8 @@ namespace
 		P.View = View.ViewUniformBuffer;
 		P.RayViewToClip = RayViewToClip;
 		P.LatticeGrowth = FMath::Max(March.LatticeGrowth, 1e-3f);
+		P.StepFootprint = FMath::Max(March.StepFootprint, 0.0f);
+		P.StepTaps = static_cast<float>(FMath::Clamp(March.StepTaps, 1, 8));   // ATMO_MAX_STEP_TAPS
 
 		// Formed here in double from this view's own camera.
 		P.PlanetOffset = FVector3f(March.PlanetCenter - View.ViewMatrices.GetViewOrigin());
@@ -1342,6 +1403,9 @@ FScreenPassTexture FAtmosphereViewExtension::Render_RenderThread(
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Composite"),
 			Shader, P, FComputeShaderUtils::GetGroupCount(OutputSize, ThreadGroupSize));
 	}
+
+	// Stage RS2: this frame's result for this view, for later passes in the same graph.
+	CloudAtmosphereViewOutputs::Publish(GraphBuilder, View, Atmosphere, ResolvedTint, Rect);
 
 	// Drop histories no view has rendered for a while.
 	for (auto It = Histories.CreateIterator(); It; ++It)

@@ -167,6 +167,11 @@ struct TRFieldParams
     float DetailStretchBias;
     float DetailStretchFlatten;
 
+	/** Stage RS3: the structure noise's spread its mips take out, all of it past
+	 *  the coarsest mip shifted by PrefilterMipShift (TR_PrefilterSpread). */
+    float PrefilterSigma;
+    float PrefilterMipShift;
+
     float4 GenusStratus;
     float4 GenusStratocumulus;
     float4 GenusCumulus;
@@ -234,6 +239,7 @@ struct TRFieldParams
  *    DeepMaterial      MaterialDepth * DeepFill, FloorSoftness
  *    NoiseStretch      structure StretchBias, StretchFlatten, detail
  *                      StretchBias, StretchFlatten
+ *    NoisePrefilter    stage RS3: the structure noise's spread, its mip shift
  *
  *  CoverThreshold arrives apart, read from the coverage pass's texel.
  *
@@ -262,6 +268,7 @@ TRFieldParams TR_BuildField(
 	float4 CloudResponse,
 	float4 DeepMaterial,
 	float4 NoiseStretch,
+	float4 NoisePrefilter,
 	float CoverThreshold)
 {
     TRFieldParams F;
@@ -334,6 +341,9 @@ TRFieldParams TR_BuildField(
     F.DetailStretchBias = clamp(NoiseStretch.z, 0.0f, 8.0f);
     F.DetailStretchFlatten = max(NoiseStretch.w, 0.0f);
 
+    F.PrefilterSigma = max(NoisePrefilter.x, 0.0f);
+    F.PrefilterMipShift = NoisePrefilter.y;
+
     F.Thickness = max(PlanetRadius * HeightScale, 1e-4f);
 
 	// One share for both ends, capped at half so a full column's ramps meet at
@@ -383,7 +393,7 @@ TRFieldParams TR_BuildField(
 	NoiseLevels, StructureSampling, StructureWarp, \
 	DetailSampling, DetailWarp, \
 	CloudGenusStratus, CloudGenusStratocumulus, CloudGenusCumulus, CloudGenusCirrus, \
-	ShadowCascades, CloudResponse, DeepMaterial, NoiseStretch, \
+	ShadowCascades, CloudResponse, DeepMaterial, NoiseStretch, NoisePrefilter, \
 	Threshold)
 
 /** The shell's ceiling: 1 below the falloff band, 0 at the atmosphere top,
@@ -1063,6 +1073,71 @@ bool TR_SlabMissed(TRColumn Col, float Height, float HalfStep)
 #endif
 }
 
+/** Stage RS3: the spread (standard deviation) of the structure noise that the
+ *  mip at Lod has averaged away. An fBm's octaves halve in amplitude as they
+ *  double in frequency, so the spread the mip removes doubles with each mip:
+ *  F.PrefilterSigma times 2^(Lod - the coarsest mip), all of it past there
+ *  (the mip shift moves that point). 0 below a hundredth, where it changes
+ *  nothing a pixel shows, so near views skip the extra work; and 0 with the
+ *  prefilter off. */
+float TR_PrefilterSpread(Texture3D Volume, float Lod, TRFieldParams F)
+{
+    if (F.PrefilterSigma <= 0.0f)
+    {
+        return 0.0f;
+    }
+
+    uint Width, Height, Depth, Levels;
+    Volume.GetDimensions(0, Width, Height, Depth, Levels);
+
+    const float Coarsest = max(float(Levels) - 1.0f + F.PrefilterMipShift, 0.0f);
+    const float Spread = F.PrefilterSigma * exp2(min(Lod - Coarsest, 0.0f));
+
+    return (Spread >= 0.01f) ? Spread : 0.0f;
+}
+
+/** THE MEAN OF THE DENSITY across a step (see TR_DensityInColumn) for one
+ *  shape: the profile's peak in the step times the structure's factor. 0 where
+ *  the shape does not clear the threshold. Shared by the sample's shape and,
+ *  under the RS3 prefilter, the shapes at the spread's nodes. */
+float TR_StepMeanDensity(
+	float ShapeAt,
+	float PeakSlab,
+	float Threshold,
+	float Coverage,
+	float DetailErode,
+	float Height,
+	float HalfStep,
+	TRColumn Col,
+	float2 Ramps,
+	TRFieldParams F)
+{
+    const float ShapeRange = max(1.0f - Threshold, 1e-3f);
+
+    if (saturate((ShapeAt - Threshold) / ShapeRange) * Coverage <= 0.0f)
+    {
+        return 0.0f;
+    }
+
+	// Shape is the profile times ShapeScale; density starts where Shape
+	// clears the threshold plus what detail erodes, in coverage units.
+    const float ShapeScale = ShapeAt / max(PeakSlab, 1e-6f);
+    const float Level = Threshold + ShapeRange * DetailErode / max(Coverage, 1e-6f);
+    const float P0 = min(Level / max(ShapeScale, 1e-6f), 1.0f);
+
+    const float Gain = ShapeScale * Coverage / (ShapeRange * max(1.0f - DetailErode, 1e-3f));
+
+	// The deep deck integrates from the step's own bottom.
+    const float Lower = TR_DEEP_DECK ? Height - HalfStep : Col.Base;
+
+    const float Excess = (HalfStep > 1e-5f)
+		? (TR_SlabExcessCumulative(Height + HalfStep, Col.Top, Lower, Ramps, P0, F)
+			- TR_SlabExcessCumulative(Height - HalfStep, Col.Top, Lower, Ramps, P0, F)) / (2.0f * HalfStep)
+		: max(TR_SlabDensity(Height, Col.Top, Col.Base, F) - P0, 0.0f);
+
+    return (P0 < 1.0f) ? saturate(Gain * Excess) : 0.0f;
+}
+
 /** Density inside a column's slab, past TR_SlabMissed. N is the spun
  *  direction, HalfStep the step's radial half-extent, Strain the atlas's noise
  *  A w. The profile is integrated across the step: a midpoint sample flips
@@ -1158,6 +1233,10 @@ float4 TR_DensityInColumn(
 
     float Shape = Profile;
 
+	// Stage RS3: the structure noise as read and the spread its mip took out.
+    float NoiseRead = 0.0f;
+    float NoiseSpread = 0.0f;
+
 #if TR_DEEP_DECK
 	// The floor reads the same noise, wherever a step reaches its band: from
 	// below its lowest ramp to its highest top, the detail's reach included.
@@ -1207,6 +1286,9 @@ float4 TR_DensityInColumn(
 		// Extrapolated past 1, the factor goes negative wherever the noise sits
 		// below 1 - 1/Erosion, and those holes survive any coverage.
         Shape *= saturate(1.0f + Col.Erosion * (Noise - 1.0f));
+
+        NoiseRead = Noise;
+        NoiseSpread = TR_PrefilterSpread(StructureVolume, StructureLod, F);
     }
 
 	// A THRESHOLD ON THE SHAPE, then coverage as a scale. Erosion sets the
@@ -1221,6 +1303,30 @@ float4 TR_DensityInColumn(
     const float Threshold = Cut + (1.0f - Cut) * (1.0f - Coverage) * F.CoverageFray;
 
     float Density = saturate((Shape - Threshold) / max(1.0f - Threshold, 1e-3f)) * Coverage;
+
+	// Stage RS3: THE MEAN OVER THE OCTAVES THE MIP TOOK OUT. They would have
+	// moved the noise about its read value by NoiseSpread; threshold and
+	// erosion are not linear, so the cloud they make is not the cloud of the
+	// mean noise. Three-point Gauss-Hermite in the noise: the read value and
+	// +- sqrt(3) spreads, weights 4/6, 1/6, 1/6 (exact for a cubic; the density
+	// is a clamped ramp of the noise). PITFALL: without it the smooth base
+	// octave is cut into round blobs once the footprint reaches it (far views,
+	// the shadow map's outer levels). Any node's cloud gates the detail.
+    const bool bSpread = NoiseSpread > 0.0f;
+    float ShapeLow = Shape;
+    float ShapeHigh = Shape;
+
+    BRANCH
+
+    if (bSpread)
+    {
+        const float Node = 1.7320508f * NoiseSpread;
+
+        ShapeLow = Profile * saturate(1.0f + Col.Erosion * (NoiseRead - Node - 1.0f));
+        ShapeHigh = Profile * saturate(1.0f + Col.Erosion * (NoiseRead + Node - 1.0f));
+
+        Density = max(Density, saturate((max(ShapeLow, ShapeHigh) - Threshold) / max(1.0f - Threshold, 1e-3f)) * Coverage);
+    }
 
 	// Density and erosion at the step's peak profile, which gate the detail
 	// fetch; the step's mean replaces them below.
@@ -1309,24 +1415,17 @@ float4 TR_DensityInColumn(
 	// and density slides with the step lattice.
     if (Density > 0.0f)
     {
-		// Shape is the profile times ShapeScale; density starts where Shape
-		// clears the threshold plus what detail erodes, in coverage units.
-        const float ShapeScale = Shape / max(PeakSlab, 1e-6f);
-        const float ShapeRange = max(1.0f - Threshold, 1e-3f);
-        const float Level = Threshold + ShapeRange * DetailErode / max(Coverage, 1e-6f);
-        const float P0 = min(Level / max(ShapeScale, 1e-6f), 1.0f);
+        Density = TR_StepMeanDensity(Shape, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F);
 
-        const float Gain = ShapeScale * Coverage / (ShapeRange * max(1.0f - DetailErode, 1e-3f));
+		// Stage RS3: the nodes' means with theirs.
+        BRANCH
 
-		// The deep deck integrates from the step's own bottom.
-        const float Lower = TR_DEEP_DECK ? Height - HalfStep : Col.Base;
-
-        const float Excess = (HalfStep > 1e-5f)
-			? (TR_SlabExcessCumulative(Height + HalfStep, Col.Top, Lower, Ramps, P0, F)
-				- TR_SlabExcessCumulative(Height - HalfStep, Col.Top, Lower, Ramps, P0, F)) / (2.0f * HalfStep)
-			: max(TR_SlabDensity(Height, Col.Top, Col.Base, F) - P0, 0.0f);
-
-        Density = (P0 < 1.0f) ? saturate(Gain * Excess) : 0.0f;
+        if (bSpread)
+        {
+            Density = (4.0f * Density
+				+ TR_StepMeanDensity(ShapeLow, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F)
+				+ TR_StepMeanDensity(ShapeHigh, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F)) / 6.0f;
+        }
     }
 
 	// The eye's floor fades as it thins, scaled after erosion and coverage so

@@ -562,6 +562,19 @@ static FCloudMaterialParams ResolveCloudMaterial(const FCloudMaterialParams& M)
     return Out;
 }
 
+// Stage RS3: live handles on Sampling's NoisePrefilter, for tuning it by eye.
+static TAutoConsoleVariable<float> CVarNoisePrefilterScale(
+    TEXT("r.CloudAtmosphere.NoisePrefilterScale"), 1.0f,
+    TEXT("Stage RS3. Scales every atmosphere's Sampling.NoisePrefilter (the structure noise's spread its mips average away; 0 there is off). ")
+    TEXT("Higher: softer, more even cloud far off and in the shadows' outer levels; 0: off everywhere. Default 1."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarNoisePrefilterMipShift(
+    TEXT("r.CloudAtmosphere.NoisePrefilterMipShift"), 0.0f,
+    TEXT("Stage RS3. Moves the mip where the prefilter takes out all the noise's spread, from the structure volume's coarsest: ")
+    TEXT("-1 a mip finer (the prefilter starts nearer the camera), +1 a mip coarser. Default 0."),
+    ECVF_Default);
+
 /** The active model's field: TR_BuildField's packed pins, in its layout, and
  *  its extinction. ONE PACKER FOR THE MARCH AND THE BAKE, so the two cannot
  *  pack differently. The pins are grouped by the shader's needs, not the
@@ -630,6 +643,11 @@ static FTerrestrialFieldParameters PackCloudField(const APlanetAtmosphereActor& 
         Detail.FlowInherit, Detail.BillowHeight, Detail.FadeNear, FMath::Max(Detail.FadeFar - Detail.FadeNear, 0.0f));
     Out.NoiseStretch = FVector4f(Structure.StretchBias, Structure.StretchFlatten, Detail.StretchBias, Detail.StretchFlatten);
 
+    // Stage RS3: the structure noise's spread its mips take out.
+    Out.NoisePrefilter = FVector4f(
+        FMath::Max(A.Sampling.NoisePrefilter, 0.0f) * FMath::Max(CVarNoisePrefilterScale.GetValueOnGameThread(), 0.0f),
+        CVarNoisePrefilterMipShift.GetValueOnGameThread(), 0.0f, 0.0f);
+
     Out.CloudGenusStratus = ToVector4(Type.Genus.Stratus);
     Out.CloudGenusStratocumulus = ToVector4(Type.Genus.Stratocumulus);
     Out.CloudGenusCumulus = ToVector4(Type.Genus.Cumulus);
@@ -671,7 +689,7 @@ static uint32 MakeShadowFieldKey(const FTerrestrialFieldParameters& F, float Pla
         F.NoiseLevels, F.StructureSampling, F.StructureWarp, F.DetailSampling, F.DetailWarp,
         F.CloudGenusStratus, F.CloudGenusStratocumulus, F.CloudGenusCumulus, F.CloudGenusCirrus,
         F.ShadowCascades, F.CloudResponse, F.CloudExtinction, F.StormExtinction, F.DeepExtinction, F.DeepMaterial,
-        F.NoiseStretch,
+        F.NoiseStretch, F.NoisePrefilter,
         FVector4f(F.CloudMotion.Z, F.CloudOpticalDepth, PlanetRadius, HeightScale) };
 
     return FCrc::MemCrc32(Pins, sizeof(Pins));
@@ -1422,6 +1440,8 @@ bool APlanetAtmosphereActor::FillMarchParams(
     Out.CellSize = Sampling.CellSize;
     Out.FreshWeight = Sampling.FreshWeight;
     Out.LatticeGrowth = Sampling.LatticeGrowth;
+    Out.StepFootprint = Sampling.StepFootprint;
+    Out.StepTaps = Sampling.StepTaps;
 
     // -- Resources ------------------------------------------------------------
 
@@ -2017,7 +2037,7 @@ void APlanetAtmosphereActor::ClaimSimulation(const FVector& PlanetCenter, float 
     }
 
     const UFlowSimConfig* SpinConfig = KeptClock.Config.Get();
-    const double SpinRate = SpinConfig ? (double)FMath::Max(SpinConfig->SimSpeed, 0.0f) : 0.0;
+    const double SpinRate = SpinConfig ? (double)FMath::Max(SpinConfig->SimSpeed, 0.0f) * (double)Sim->GetTimeScale() : 0.0;   // stage RS3
 
     FlowTarget = KeptFlow;
     SimDebugView = nullptr;

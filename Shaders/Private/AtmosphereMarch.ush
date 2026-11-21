@@ -142,6 +142,10 @@ AtmoLightConstants Atmo_LightConstants(Texture2DArray ShadowMap, AtmoShadowCamer
     C.Shadow = AtmoShadow_MakeReader(ShadowMap,
 		mul(P.WorldToLocal, P.Atmo.lightRayParams.lightDir), ShadowCameras, Field_ShadowFrame(P.Field));
 
+	// Stage RS4: the footprint's level of detail, from the camera (the ray's
+	// origin, camera-relative world) and a pixel's angle.
+    AtmoShadow_SetView(C.Shadow, Atmo_ToLocal(P.Atmo.mainRayParams.cameraPos, P), Atmo_PixelAngle());
+
 	// The bake's fold constant, divided back out to leave the material-weighted
 	// depth; .y is the ceiling's scale.
     C.Fold = Field_FoldConstant(P.Atmo, P.Scatter);
@@ -264,8 +268,6 @@ AtmoSurfaceSun Atmo_SurfaceSun(
     float3 CloudSun = float3(1.0f, 1.0f, 1.0f);
 
 #if ATMO_FIELD_CLOUDS
-    const float3 LightLocal = mul(P.WorldToLocal, P.Atmo.lightRayParams.lightDir);
-
 	// The fold constant and the tau scale as the light march builds them,
 	// minus the octave term: a surface receives single scattering. The
 	// ceiling is the slab's ATMO_SHADOW_SATURATION under either deck.
@@ -273,11 +275,13 @@ AtmoSurfaceSun Atmo_SurfaceSun(
 
     const float TauScale = max(Fold.y, ATMO_SHADOW_MIN_TAU_SCALE);
 
-	// NO LOOKUP JITTER: see AtmoShadow_SurfaceOptDepth.
-    const float SurfaceOptDepth = AtmoShadow_SurfaceOptDepth(
-		ShadowMap, ShadowSampler, SurfaceLocal, LightLocal, ShadowCameras,
-		float2(0.0f, 0.0f), ATMO_SHADOW_SATURATION / TauScale,
-		Field_ShadowFrame(P.Field), Fold.x)
+	// NO LOOKUP JITTER: see AtmoShadow_SurfaceOptDepth. (Stage RS4: through
+	// the march's reader, whose light is this one in the planet's frame, so
+	// geometry takes the light's pivot and the footprint's level of detail as
+	// the deck does.)
+    const float SurfaceOptDepth = AtmoShadow_SurfaceOptDepthWith(
+		ShadowMap, ShadowSampler, C.Shadow, SurfaceLocal,
+		float2(0.0f, 0.0f), ATMO_SHADOW_SATURATION / TauScale, Fold.x)
 		* P.Atmo.surfaceShadowParams.strength;
 
 	// THE RECEIVER'S MATERIAL COLOURS THE DECK IT WAS SHADOWED BY, the rule
@@ -710,7 +714,17 @@ float4 Atmo_MainMarchDepth(
                 P.Field.DetailFade = 1.0f - smoothstep(
 					P.Field.DetailFadeNear, P.Field.DetailFadeFar, SampleDistance);
 
-                P.Field.PixelFootprint = SampleDistance * PixelAngle;
+				// Stage RS1: AT LEAST THE STEP'S OWN LENGTH (StepFootprint times it),
+				// so detail finer than the step is read as its mean, not drawn at one
+				// jittered point of it: blur, never grain. A tapped step's reads are
+				// each a tap long. StepFootprint 0 is the pixel's alone, as before.
+                const int Taps = (bCloudSample && Pos >= RefineUntil)
+					? clamp(int(StepTaps + 0.5f), 1, ATMO_MAX_STEP_TAPS) : 1;
+
+                const float TapLength = CurrentStep / float(Taps);
+
+                P.Field.PixelFootprint = max(SampleDistance * PixelAngle,
+					StepFootprint * TapLength * InvPlanetRadius);
 
                 const float3 LocalPos = Atmo_ToLocal(SamplePos, P);
 
@@ -725,7 +739,66 @@ float4 Atmo_MainMarchDepth(
                     const float RadialRate = abs(dot(LocalDir, LocalUp));
                     const float StepHalfHeight = RadialRate * CurrentStep * 0.5f / P.Field.Thickness;
 
-                    Sample = Field_Sample(FIELD_TEXTURE_ARGS, LocalPos, StepHalfHeight, P.Field);
+                    BRANCH
+
+                    if (Taps <= 1)
+                    {
+                        Sample = Field_Sample(FIELD_TEXTURE_ARGS, LocalPos, StepHalfHeight, P.Field);
+                    }
+                    else
+                    {
+						// Stage RS1: THE STEP'S RUN READ AT Taps POINTS, stratified at
+						// the step's own jitter (the galaxy march's paradigm C: one
+						// jittered read of a long step through fine detail is the
+						// grain). Each read is a tap long, at its own distance's fade
+						// and footprint; density is their mean, the material and the
+						// rest their density-weighted mean. The light below is read
+						// once, at the step's sample, as before. A tap ending at the
+						// terminus stays one-sided, as the step's sample does.
+                        float DensitySum = 0.0f;
+                        float3 WeightedRest = float3(0.0f, 0.0f, 0.0f);
+                        float3 FirstRest = float3(0.0f, 0.0f, 0.0f);
+
+                        LOOP
+
+                        for (int k = 0; k < Taps; k++)
+                        {
+                            const float TapOffset = min((StepSeed - 0.5f) * TapLength,
+								MaxDist - (Pos + TapLength * float(k + 1)));
+
+                            const float TapT = Pos + TapLength * (float(k) + 0.5f) + TapOffset;
+                            const float3 TapWorld = RayOrigin + RayDir * TapT;
+                            const float3 TapLocal = Atmo_ToLocal(TapWorld, P);
+                            const float TapRadius = max(length(TapWorld - P.Atmo.planetParams.planetPos), 1e-4f);
+                            const float TapDistance = TapT * InvPlanetRadius;
+
+                            P.Field.DetailFade = 1.0f - smoothstep(
+								P.Field.DetailFadeNear, P.Field.DetailFadeFar, TapDistance);
+
+                            P.Field.PixelFootprint = max(TapDistance * PixelAngle,
+								StepFootprint * TapLength * InvPlanetRadius);
+
+                            const float TapRadial = abs(dot(LocalDir, TapLocal / TapRadius));
+
+                            const float4 Tap = Field_Sample(FIELD_TEXTURE_ARGS, TapLocal,
+								TapRadial * TapLength * 0.5f / P.Field.Thickness, P.Field);
+
+                            DensitySum += Tap.x;
+                            WeightedRest += Tap.x * Tap.yzw;
+                            FirstRest = (k == 0) ? Tap.yzw : FirstRest;
+                        }
+
+                        Sample.x = DensitySum / float(Taps);
+                        Sample.yzw = (DensitySum > 0.0f) ? WeightedRest / DensitySum : FirstRest;
+
+						// The step's own fade and footprint again, for anything after
+						// the field read that takes them.
+                        P.Field.DetailFade = 1.0f - smoothstep(
+							P.Field.DetailFadeNear, P.Field.DetailFadeFar, SampleDistance);
+
+                        P.Field.PixelFootprint = max(SampleDistance * PixelAngle,
+							StepFootprint * TapLength * InvPlanetRadius);
+                    }
 
 					// The first cloud on a coarse step: nothing is accumulated,
 					// and the step is taken again as substeps.

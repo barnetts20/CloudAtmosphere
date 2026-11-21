@@ -649,6 +649,35 @@ struct CLOUDATMOSPHERE_API FAtmosphereSamplingParams
 	 *  and costlier. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "0.001", UIMax = "1.0"))
 	float LatticeGrowth = 0.2f;
+
+	/** Stage RS1. A cloud sample reads the noise over at least this many of its
+	 *  step's lengths, not only its pixel's width, so detail finer than a step
+	 *  is read as its mean (softer) instead of drawn at one random point of it
+	 *  (grain). 0 is the pixel's width alone; about 0.5 is the usual setting. No
+	 *  cost: a coarser mip. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "0.0", UIMax = "2.0"))
+	float StepFootprint = 0.0f;
+
+	/** Stage RS1. Noise reads along each cloud step, spread evenly over it and
+	 *  averaged, the light still read once: a long step through fine detail
+	 *  stops being a single random draw, the main source of grain far from the
+	 *  camera and along grazing views of a thin deck. 1 is one read, as before;
+	 *  each more costs about one more field read per cloud step. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "1", ClampMax = "8"))
+	int32 StepTaps = 1;
+
+	/** Stage RS3. The structure noise's spread (its standard deviation, in its
+	 *  own 0-1 units: about 0.15-0.25 for the shipped volumes) that the mips
+	 *  average away, so cloud read at a coarse mip is the mean of the cloud the
+	 *  finer octaves would have made, not the cloud of the mean noise. Without
+	 *  it, once the footprint reaches the volume's base octaves (far views, the
+	 *  shadow map's outer levels) coverage and erosion cut the smooth base noise
+	 *  into round blobs. The share taken out at a mip L is this times
+	 *  2^(L - the coarsest mip), all of it past the coarsest. 0: off, as before
+	 *  (bit for bit). Cost: two more evaluations of the density's closed form
+	 *  per structure read, no more fetches. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "0.0", UIMax = "0.5"))
+	float NoisePrefilter = 0.0f;
 };
 
 /** The deep deck beneath the slab (TR_DEEP_DECK). */

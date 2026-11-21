@@ -74,6 +74,22 @@ void Atmo_ChordSteps(float Length, float Count, float Spread, out float First, o
  *  views. */
 float LatticeGrowth;
 
+/** Stage RS1 (actor's Sampling group): a cloud sample's noise footprint is at
+ *  least this times its step's length (or its tap's), not only the pixel's: a
+ *  step longer than the detail draws it at one jittered point, which is grain,
+ *  where the mip at the step's length reads its mean. 0: the pixel's alone. */
+float StepFootprint;
+
+/** Stage RS1 (actor's Sampling group): field reads along each coarse cloud
+ *  step, stratified at the step's jitter, their density averaged; the light is
+ *  read once. 1: one read, the march as before. */
+float StepTaps;
+
+/** Most taps a step takes, whatever StepTaps asks. */
+#ifndef ATMO_MAX_STEP_TAPS
+#define ATMO_MAX_STEP_TAPS 8
+#endif
+
 #ifndef ATMO_ENTRY_SUBSTEPS
 #define ATMO_ENTRY_SUBSTEPS 4.0f
 #endif

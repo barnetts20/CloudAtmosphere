@@ -53,6 +53,11 @@ SHADER_PARAMETER(FVector4f, DeepMaterial)
 
 // Each noise layer's StretchBias and StretchFlatten, structure then detail.
 SHADER_PARAMETER(FVector4f, NoiseStretch)
+
+// Stage RS3: the structure noise's spread the mips take out (Sampling's
+// NoisePrefilter times r.CloudAtmosphere.NoisePrefilterScale) and the shift of
+// the mip where it is all gone (r.CloudAtmosphere.NoisePrefilterMipShift).
+SHADER_PARAMETER(FVector4f, NoisePrefilter)
 SHADER_PARAMETER(float, CloudOpticalDepth)
 
 END_SHADER_PARAMETER_STRUCT()

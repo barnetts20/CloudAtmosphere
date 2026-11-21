@@ -676,11 +676,13 @@ void UFlowSimSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	Simulation = new FFlowSimulation();
 
 	PreActorTickHandle = FWorldDelegates::OnWorldPreActorTick.AddUObject(this, &UFlowSimSubsystem::OnPreActorTick);
+	PostActorTickHandle = FWorldDelegates::OnWorldPostActorTick.AddUObject(this, &UFlowSimSubsystem::OnPostActorTick);
 }
 
 void UFlowSimSubsystem::Deinitialize()
 {
 	FWorldDelegates::OnWorldPreActorTick.Remove(PreActorTickHandle);
+	FWorldDelegates::OnWorldPostActorTick.Remove(PostActorTickHandle);
 
 	if (Simulation)
 	{
@@ -857,7 +859,7 @@ void UFlowSimSubsystem::ReportCourant() const
 	// the rotation and the grid; the step rate falls out of the speed.
 	const int32 W = FlowSimShader::GridLongitude(Config->GridResolution);
 	const float Step = Config->GetStepSize();
-	const float Steps = FMath::Max(Config->SimSpeed, 0.0f) / 60.0f / Step;
+	const float Steps = GetEffectiveSimSpeed() / 60.0f / Step;   // stage RS3: with the time scale
 	const float C = FlowSimProfile::WaveSpeed(*Config);
 	const FFlowSimScales Speeds = Config->ResolveScales();
 
@@ -870,7 +872,7 @@ void UFlowSimSubsystem::ReportCourant() const
 		TEXT("Speed %.4f: %.1f steps of %.6f per frame at 60fps. ")
 		TEXT("Advective Courant %.3f, gravity-wave Courant %.3f (implicit), ")
 		TEXT("Froude %.2f, Coriolis %.3f rad/step, wave speed %.3f."),
-		Config->SimSpeed, Steps, Step,
+		GetEffectiveSimSpeed(), Steps, Step,
 		Advective, Gravity, Froude, RotationPerStep, C);
 
 	// GRID DAMPING, per turnover: the implicit scheme's share at this step, and
@@ -965,7 +967,7 @@ void UFlowSimSubsystem::ReportCourant() const
 	UE_LOG(LogFlowSim, Log,
 		TEXT("A turnover is %.3f of a day; %.2f turnovers a second at SimSpeed %.4f. In days: cloud %.2f, ")
 		TEXT("storm %.2f, storm cell %.2f to %.2f, forcing pattern %.2f. Storm cell radius %.1f to %.1f degrees."),
-		Speeds.Turnover / Day, FMath::Max(Config->SimSpeed, 0.0f) / Speeds.Turnover, Config->SimSpeed,
+		Speeds.Turnover / Day, GetEffectiveSimSpeed() / Speeds.Turnover, GetEffectiveSimSpeed(),
 		Speeds.CloudLifetime / Day, Speeds.StormLifetime / Day,
 		Speeds.CellLifetimeRange.X / Day, Speeds.CellLifetimeRange.Y / Day, Speeds.ForcingLifetime / Day,
 		FMath::RadiansToDegrees(Speeds.CellRadiusRange.X), FMath::RadiansToDegrees(Speeds.CellRadiusRange.Y));
@@ -1917,6 +1919,21 @@ void UFlowSimSubsystem::Tick(float DeltaTime)
 	BakeShadowMap();
 }
 
+void UFlowSimSubsystem::OnPostActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaTime)
+{
+	// STAGE RS4: A REQUEST MADE AFTER TICK GOES OUT THIS FRAME. An atmosphere
+	// ticking in a late group (a host that places its planet in
+	// TG_PostUpdateWork, after the tickable objects) commits its bake's camera
+	// and light at once and packs the march with them; drained only at the next
+	// Tick, the bake ran a frame later, so each finished level was read for one
+	// frame at its new camera and light over its old texels: a shadow flashing
+	// in the wrong place at every rebake while the camera or the sun moved.
+	if (InWorld == GetWorld() && ShadowRequests.Num() > 0)
+	{
+		BakeShadowMap();
+	}
+}
+
 void UFlowSimSubsystem::OnPreActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaTime)
 {
 	if (InWorld == GetWorld())
@@ -2225,11 +2242,12 @@ void UFlowSimSubsystem::StepSimulation(float DeltaTime)
 		PendingTime = RunStep;
 		Blend = 1.0f;
 	}
-	else if (!bPaused && Config->SimSpeed > 0.0f)
+	else if (!bPaused && GetEffectiveSimSpeed() > 0.0f)
 	{
 		// Speed times frame time, the frame time clamped so a slow frame asks
-		// for no more than a tenth of a second's worth.
-		PendingTime += Config->SimSpeed * FMath::Min(DeltaTime, 0.1f);
+		// for no more than a tenth of a second's worth. Stage RS3: the speed
+		// with the game's time scale.
+		PendingTime += GetEffectiveSimSpeed() * FMath::Min(DeltaTime, 0.1f);
 
 		// A frame at the hang guard drops the excess rather than owing it. The
 		// ratio is held in float before it becomes an integer.
@@ -2255,18 +2273,18 @@ void UFlowSimSubsystem::StepSimulation(float DeltaTime)
 		{
 			UE_LOG(LogFlowSim, Warning,
 				TEXT("SimSpeed %.4f needs more than %d steps a frame; running slower than asked."),
-				Config->SimSpeed, FlowSimStep::MaxPerFrame);
+				GetEffectiveSimSpeed(), FlowSimStep::MaxPerFrame);
 		}
 		else if (Level == 1)
 		{
 			UE_LOG(LogFlowSim, Warning,
 				TEXT("SimSpeed %.4f takes %d steps a frame; the sim now dominates frame time."),
-				Config->SimSpeed, Substeps);
+				GetEffectiveSimSpeed(), Substeps);
 		}
 		else
 		{
 			UE_LOG(LogFlowSim, Log, TEXT("SimSpeed %.4f takes %d steps a frame."),
-				Config->SimSpeed, Substeps);
+				GetEffectiveSimSpeed(), Substeps);
 		}
 	}
 

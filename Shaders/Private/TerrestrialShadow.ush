@@ -94,5 +94,18 @@ AtmoShadowFrame TR_ShadowFrame(TRFieldParams F)
         Frame.Extents[Level] = TR_ShadowCascadeExtent(F, Level);
     }
 
+	// Stage RS4, the light's pivot (AtmoShadow_PivotDistance): the slab's
+	// middle, CloudBase plus half CloudThickness, under the map's top; the
+	// lowest base below it. None under the deep deck, which has no underside
+	// to read from.
+#if TR_DEEP_DECK
+    Frame.PivotRadius = 0.0f;
+    Frame.PivotBase = 0.0f;
+#else
+    Frame.PivotRadius = min(F.PlanetRadius + F.Thickness * max(F.CloudBase + 0.5f * F.CloudThickness, 0.0f),
+		Frame.CullRadius);
+    Frame.PivotBase = min(F.PlanetRadius + F.Thickness * max(TR_BaseMin(F), 0.0f), Frame.PivotRadius);
+#endif
+
     return Frame;
 }

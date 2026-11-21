@@ -133,6 +133,21 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Flow Sim")
 	UFlowSimConfig* GetConfig() const { return Config; }
 
+	/** Stage RS3: a multiplier on the config's SimSpeed, set at run time by a
+	 *  game that keeps its own clock (a time scale, a day length), so the
+	 *  weather keeps its pace without writing the config asset. 1: the config's
+	 *  speed, as before; 0 freezes the sim, as SimSpeed 0 does. Every use of
+	 *  SimSpeed takes it: the steps per frame and a kept field's spin. */
+	UFUNCTION(BlueprintCallable, Category = "Flow Sim")
+	void SetTimeScale(float InTimeScale) { TimeScale = FMath::Max(InTimeScale, 0.0f); }
+
+	UFUNCTION(BlueprintCallable, Category = "Flow Sim")
+	float GetTimeScale() const { return TimeScale; }
+
+	/** The sim time a second of world time runs: the config's SimSpeed times the
+	 *  time scale. 0 without a config. */
+	float GetEffectiveSimSpeed() const { return Config ? FMath::Max(Config->SimSpeed, 0.0f) * TimeScale : 0.0f; }
+
 	/** Simulated time elapsed. */
 	UFUNCTION(BlueprintCallable, Category = "Flow Sim")
 	float GetSimulatedTime() const { return (float)SimulatedTime; }
@@ -210,6 +225,12 @@ private:
 	 *  that has no actor ticks. */
 	void OnPreActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaTime);
 
+	/** Stage RS4: the bakes requested after Tick, from actors in the late tick
+	 *  groups (TG_PostUpdateWork, TG_LastDemotable), go out after every actor's
+	 *  tick and before the frame renders. Tick has already sent the ones before
+	 *  it; this sends the rest. */
+	void OnPostActorTick(UWorld* InWorld, ELevelTick TickType, float DeltaTime);
+
 	/** Once per frame: resolves claims, auto-starts if unclaimed, then StepSimulation. */
 	void Advance(float DeltaTime);
 
@@ -258,6 +279,7 @@ private:
 	void StepSimulation(float DeltaTime);
 
 	FDelegateHandle PreActorTickHandle;
+	FDelegateHandle PostActorTickHandle;
 
 	/** Set by OnPreActorTick, cleared by Tick. */
 	bool bSteppedThisFrame = false;
@@ -279,6 +301,9 @@ private:
 
 	UPROPERTY(Transient)
 	TObjectPtr<UFlowSimConfig> Config;
+
+	/** Stage RS3: SetTimeScale's multiplier on SimSpeed. */
+	float TimeScale = 1.0f;
 
 	/** The cube atlas the sim resamples its output onto, RGBA16F with
 	 *  4 * LayerCount slices; see FlowField.ush. */

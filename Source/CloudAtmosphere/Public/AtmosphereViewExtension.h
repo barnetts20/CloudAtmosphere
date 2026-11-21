@@ -12,6 +12,16 @@ class FTextureRenderTargetResource;
 struct FPostProcessMaterialInputs;
 struct FScreenPassTexture;
 
+/** Stage RS2: what this frame's atmosphere left over the scene for View, for passes later in the
+ *  same post-processing graph (render thread; after BeforeDOF, e.g. after motion blur): Color rgb
+ *  the in-scattered light (unexposed: times the view's pre-exposure, as the composite adds it), a
+ *  the green channel's transmittance; Tint r the red's, g the blue's. Texel (0, 0) is Rect.Min of
+ *  the scene colour the atmosphere composited (the internal resolution). False when no atmosphere
+ *  drew for this view in this graph; with several, the last one drawn. Lets content drawn after
+ *  the upscaler (a sky's point sprites, say) pass behind the clouds and the air as the scene did. */
+CLOUDATMOSPHERE_API bool CloudAtmosphere_GetViewOutput(const FRDGBuilder& GraphBuilder, const FSceneView& View,
+	FRDGTextureRef& OutColor, FRDGTextureRef& OutTint, FIntRect& OutRect);
+
 /** ATMO_MODEL, the march's permutation: the field it compiles. */
 namespace AtmosphereMarchModel
 {
@@ -98,6 +108,8 @@ struct CLOUDATMOSPHERE_API FAtmosphereMarchParams
 	int32 CellSize = 0;
 	float FreshWeight = 0.0f;
 	float LatticeGrowth = 0.0f;
+	float StepFootprint = 0.0f;   // Stage RS1
+	int32 StepTaps = 1;           // Stage RS1
 
 	// -- Resources: game-thread objects, resolved to RHI handles on the render
 	// thread, as the shadow bake does.

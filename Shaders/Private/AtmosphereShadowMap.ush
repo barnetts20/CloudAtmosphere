@@ -88,6 +88,21 @@
 #define ATMO_SHADOW_NEAR_BLEND 0.75f
 #endif
 
+/** Stage RS4, the footprint's level of detail: a finer level fades in where the
+ *  level outside it is too coarse for the pixel, from its texel at START pixel
+ *  footprints (none of the finer) to END (all of it). Below one footprint the
+ *  coarser texel draws everything the pixel can show, so the finer adds
+ *  nothing but its window's edge: from orbit, the camera's windows land
+ *  wherever the camera projects along the light and hop as they follow it, a
+ *  sharper (and, nearest, grained) patch flickering across the disc. */
+#ifndef ATMO_SHADOW_LOD_START
+#define ATMO_SHADOW_LOD_START 1.0f
+#endif
+
+#ifndef ATMO_SHADOW_LOD_END
+#define ATMO_SHADOW_LOD_END 2.0f
+#endif
+
 /** The map's geometry, the model's only contribution. */
 struct AtmoShadowFrame
 {
@@ -101,6 +116,14 @@ struct AtmoShadowFrame
 	/** Half-width per cascade, outermost first and non-increasing; zero
 	 *  collapses a level. */
     float Extents[ATMO_SHADOW_CASCADES];
+
+	/** Stage RS4, the light's pivot: the radius where a light ray from under
+	 *  the deck is taken to meet the cloud (the deck's middle), and the lowest
+	 *  base, under which the whole correction applies. A PivotRadius of 0 turns
+	 *  it off (the deep deck, whose medium is everywhere). Read only by the
+	 *  march: AtmoShadow_PivotDistance. */
+    float PivotRadius;
+    float PivotBase;
 };
 
 /** The smallest and largest channel of the two materials' extinction tints.
@@ -360,6 +383,17 @@ struct AtmoShadowReader
     float Thickness;
     float2 Centre[ATMO_SHADOW_CASCADES];
     float HalfWidth[ATMO_SHADOW_CASCADES];
+
+	/** Stage RS4: the frame's pivot; each level's texel on the plane, world
+	 *  units near the sub-light point; and the view the footprint is measured
+	 *  from (AtmoShadow_SetView), the camera planet-local and a pixel's angle.
+	 *  An angle of 0, MakeReader's, reads every level the windows hold, as
+	 *  before. */
+    float PivotRadius;
+    float PivotBase;
+    float LevelTexel[ATMO_SHADOW_CASCADES];
+    float3 CameraLocal;
+    float PixelAngle;
 };
 
 AtmoShadowReader AtmoShadow_MakeReader(
@@ -407,7 +441,95 @@ AtmoShadowReader AtmoShadow_MakeReader(
 			: float2(0.0f, 0.0f);
     }
 
+	// Stage RS4. A disc texel near the sub-light point spans the warp's slope
+	// there, A / sin(A), times the plane's extent.
+    const float WarpA = AtmoShadow_WarpAngle();
+    const float WarpSlope = (WarpA < 1e-3f) ? 1.0f : WarpA / sin(WarpA);
+
+    UNROLL
+
+    for (int Texel = 0; Texel < ATMO_SHADOW_CASCADES; Texel++)
+    {
+        R.LevelTexel[Texel] = 2.0f * R.HalfWidth[Texel] * R.Extent0 * WarpSlope / max(R.MapSize.x, 1.0f);
+    }
+
+    R.PivotRadius = Frame.PivotRadius;
+    R.PivotBase = Frame.PivotBase;
+    R.CameraLocal = float3(0.0f, 0.0f, 0.0f);
+    R.PixelAngle = 0.0f;
+
     return R;
+}
+
+#ifndef ATMO_ABLATE
+#define ATMO_ABLATE(Bit) false
+#endif
+
+/** Stage RS4: the view the footprint's level of detail is measured from, the
+ *  camera planet-local and the angle one pixel subtends. The march sets it;
+ *  without it every level the windows hold is read. */
+void AtmoShadow_SetView(inout AtmoShadowReader R, float3 CameraLocal, float PixelAngle)
+{
+    R.CameraLocal = CameraLocal;
+    R.PixelAngle = max(PixelAngle, 0.0f);
+}
+
+/** Stage RS4, THE LIGHT'S PIVOT. A level is read in the light it was baked
+ *  with, and levels bake a few frames apart, so under a turning light (the
+ *  day, faster with the time scale) each holds its shadows where an older sun
+ *  put them, and steps them on at each rebake. Worst at sunrise and sunset:
+ *  there a ground shadow lies tens of kilometres from its cloud, and moves by
+ *  that distance over the sun's turn. The shadowing cloud sits where the
+ *  CURRENT light ray from the point crosses the deck, so the point is read as
+ *  the one behind that crossing on the baked light's ray, the same distance
+ *  back: LocalPos + (L - LevelL) Pivot. The level's ray through that point
+ *  crosses the deck where the current one does, and the shadows move with the
+ *  sun between bakes. Pivot is the distance along the current light to the
+ *  deck's middle, whole under the lowest base, easing to 0 at the middle (a
+ *  point in the deck is shadowed by the cloud around it; above it, nothing to
+ *  move). 0 where the frame has no pivot. */
+float AtmoShadow_PivotDistance(AtmoShadowReader R, float3 LocalPos)
+{
+    if (R.PivotRadius <= 0.0f || ATMO_ABLATE(16384u))
+    {
+        return 0.0f;
+    }
+
+    const float Radius = length(LocalPos);
+    const float Share = saturate((R.PivotRadius - Radius) / max(R.PivotRadius - R.PivotBase, 1e-4f * R.PivotRadius));
+
+    if (Share <= 0.0f)
+    {
+        return 0.0f;
+    }
+
+	// The forward crossing of the pivot's sphere, from inside it (C < 0). The
+	// factored difference of squares keeps float's digits at planet radii, and
+	// with the light above the horizon the root's other form, -C / (Root + B),
+	// does not cancel two numbers of a planet radius to leave kilometres.
+    const float B = dot(LocalPos, R.L);
+    const float C = (Radius - R.PivotRadius) * (Radius + R.PivotRadius);
+    const float Root = sqrt(max(B * B - C, 0.0f));
+
+    return Share * ((B > 0.0f) ? -C / max(Root + B, 1e-6f) : Root - B);
+}
+
+/** Stage RS4: the share of Level (1 or finer) a point takes for its footprint,
+ *  before its window's edge: from none, where the level outside it already
+ *  draws everything the pixel shows, to all (ATMO_SHADOW_LOD_START and END).
+ *  Distance alone sets it, so it does not move as the windows hop. 1 with no
+ *  view set. */
+float AtmoShadow_FinerUse(AtmoShadowReader R, int Level, float3 LocalPos)
+{
+    if (R.PixelAngle <= 0.0f || Level <= 0 || ATMO_ABLATE(8192u))
+    {
+        return 1.0f;
+    }
+
+    const float Footprint = R.PixelAngle * length(LocalPos - R.CameraLocal);
+
+    return smoothstep(ATMO_SHADOW_LOD_START, ATMO_SHADOW_LOD_END,
+		R.LevelTexel[Level - 1] / max(Footprint, 1e-6f));
 }
 
 /** A point's disc coordinate and depth from the shell entry in a level's
@@ -423,6 +545,13 @@ bool AtmoShadow_LevelCoords(AtmoShadowReader R, int Level, float3 LocalPos, out 
     Disc = AtmoShadow_PlaneToDisc(Plane / R.Extent0);
 
     return HalfChordSq > 0.0f;
+}
+
+/** A point's disc coordinate and depth in a level, as LevelCoords gives them,
+ *  read behind the light's pivot (AtmoShadow_PivotDistance). */
+bool AtmoShadow_LevelLookup(AtmoShadowReader R, int Level, float3 LocalPos, float Pivot, out float2 Disc, out float Depth)
+{
+    return AtmoShadow_LevelCoords(R, Level, LocalPos + (R.L - R.LevelL[Level]) * Pivot, Disc, Depth);
 }
 
 /** R1a's walk, every containing level read (kept for the A/B of P1f: bit 2048 of
@@ -449,7 +578,10 @@ float AtmoShadow_ReadTauAllLevels(
     float2 Disc;
     float Depth;
 
-    if (!AtmoShadow_LevelCoords(R, 0, LocalPos, Disc, Depth))
+	// Stage RS4: every level read behind the light's pivot.
+    const float Pivot = AtmoShadow_PivotDistance(R, LocalPos);
+
+    if (!AtmoShadow_LevelLookup(R, 0, LocalPos, Pivot, Disc, Depth))
     {
         return 0.0f;
     }
@@ -467,7 +599,7 @@ float AtmoShadow_ReadTauAllLevels(
         float2 LevelDisc;
         float LevelDepth;
 
-        if (HalfWidth <= 0.0f || !AtmoShadow_LevelCoords(R, Level, LocalPos, LevelDisc, LevelDepth))
+        if (HalfWidth <= 0.0f || !AtmoShadow_LevelLookup(R, Level, LocalPos, Pivot, LevelDisc, LevelDepth))
         {
             continue;
         }
@@ -485,15 +617,15 @@ float AtmoShadow_ReadTauAllLevels(
 			ShadowMap, ShadowSampler, Level, LevelDisc, R.Centre[Level], HalfWidth, LevelDepth,
 			JitterTexels, R.MapSize, Ceiling);
 
-        Tau = lerp(Finer, Tau, smoothstep(ATMO_SHADOW_NEAR_BLEND, 1.0f, Edge));
+		// (Stage RS4: and the footprint's share.)
+        const float Coarser = 1.0f - (1.0f - smoothstep(ATMO_SHADOW_NEAR_BLEND, 1.0f, Edge))
+			* AtmoShadow_FinerUse(R, Level, LocalPos);
+
+        Tau = lerp(Finer, Tau, Coarser);
     }
 
     return Tau;
 }
-
-#ifndef ATMO_ABLATE
-#define ATMO_ABLATE(Bit) false
-#endif
 
 /** Optical depth between a planet-local position and the light, on the fastest
  *  channel; Ceiling bounds the tail. Every cascade holds the whole field at its
@@ -535,7 +667,10 @@ float AtmoShadow_ReadTau(
     float Weights[ATMO_SHADOW_CASCADES];
     bool Inside[ATMO_SHADOW_CASCADES];
 
-    if (!AtmoShadow_LevelCoords(R, 0, LocalPos, Discs[0], Depths[0]))
+	// Stage RS4: every level read behind the light's pivot.
+    const float Pivot = AtmoShadow_PivotDistance(R, LocalPos);
+
+    if (!AtmoShadow_LevelLookup(R, 0, LocalPos, Pivot, Discs[0], Depths[0]))
     {
         return 0.0f;
     }
@@ -556,7 +691,7 @@ float AtmoShadow_ReadTau(
         Discs[Level] = float2(0.0f, 0.0f);
         Depths[Level] = 0.0f;
 
-        Inside[Level] = HalfWidth > 0.0f && AtmoShadow_LevelCoords(R, Level, LocalPos, Discs[Level], Depths[Level]);
+        Inside[Level] = HalfWidth > 0.0f && AtmoShadow_LevelLookup(R, Level, LocalPos, Pivot, Discs[Level], Depths[Level]);
         Weights[Level] = 1.0f;
 
         if (Inside[Level])
@@ -565,8 +700,12 @@ float AtmoShadow_ReadTau(
             const float2 Relative = (Discs[Level] - R.Centre[Level]) / HalfWidth;
             const float Edge = max(abs(Relative.x), abs(Relative.y));
 
-            Inside[Level] = Edge < 1.0f;
-            Weights[Level] = smoothstep(ATMO_SHADOW_NEAR_BLEND, 1.0f, Edge);
+			// (Stage RS4: the coarser share is the edge's, or more where the
+			// footprint has no use for this level; a level with no share left
+			// is not read.)
+            Weights[Level] = 1.0f - (1.0f - smoothstep(ATMO_SHADOW_NEAR_BLEND, 1.0f, Edge))
+				* AtmoShadow_FinerUse(R, Level, LocalPos);
+            Inside[Level] = Edge < 1.0f && Weights[Level] < 1.0f;
 
             if (Inside[Level] && Weights[Level] <= 0.0f)
             {
@@ -611,6 +750,29 @@ float AtmoShadow_Tau(
 {
     return AtmoShadow_ReadTau(ShadowMap, ShadowSampler,
 		AtmoShadow_MakeReader(ShadowMap, LightLocal, Cameras, Frame), LocalPos, JitterTexels, Ceiling);
+}
+
+/** AtmoShadow_SurfaceOptDepth with a reader already built, the march's
+ *  (Stage RS4: its view set, so geometry takes the footprint's level of detail
+ *  as the deck does). */
+float AtmoShadow_SurfaceOptDepthWith(
+	Texture2DArray ShadowMap,
+	SamplerState ShadowSampler,
+	AtmoShadowReader R,
+	float3 LocalPos,
+	float2 JitterTexels,
+	float Ceiling,
+	float FoldConstant)
+{
+    if (dot(LocalPos, LocalPos) > R.CullRadius * R.CullRadius)
+    {
+        return 0.0f;
+    }
+
+    const float Tau = AtmoShadow_ReadTau(ShadowMap, ShadowSampler, R, LocalPos, JitterTexels, Ceiling);
+
+	// Per world unit, so no floor: zero means no cloud.
+    return (FoldConstant > 0.0f) ? Tau / FoldConstant : 0.0f;
 }
 
 /** Material-weighted optical depth between a point on opaque geometry and the
