@@ -61,3 +61,30 @@ Owner, 2026-11-19 21:59 (Unified Universe, the planet's day on its clock; screen
 2. On the ground and in low flight at sunrise and sunset, then at a fast clock (a day a minute): the cloud shadows sweep smoothly instead of stepping in chunks. `r.CloudAtmosphere.March.Ablate 16384`: the old reads.
 3. Midday on the ground: no visible change from RS3 (both corrections are near zero there).
 4. `stat gpu`: the march about as before on the ground, a little cheaper from orbit.
+
+## Stage RS5: far cloud by its light, the noise's spread measured
+
+Owner, 2026-11-21 09:33 (Unified Universe): "what about the cloud layer at a distance? The bug where it loses the correct cloud shapes and goes white with circular cutouts?" RS3's prefilter was on in the owner's last run (`prefilter 0.20` in the log) and did not fix it. Owner's approval for this stage: "Both, staged (Recommended)" (Unified Universe D-307).
+
+**What was wrong (measured offline, Unified Universe `farcloud/slab.py`).** Two things, the second the main one.
+
+- **RS3's spread was far too small at middle distances.** Its law, `NoisePrefilter × 2^(Lod − coarsest)`, spreads a noise's variance evenly from the texel to the whole volume. Cloud noise holds most of its variance at its base octave, so the middle mips take out far more than the law says: at the home planet's scale the law gave ~0.02 at 10 radii, where a base-octave noise has ~0.15–0.2 gone.
+- **The march exponentiates the mean density.** A pixel whose footprint holds several clouds and the gaps between them sees their transmittance averaged: half covered by opaque cloud is half clear. The march multiplies `exp(-density × step)`, so it takes the transmittance of the mean density, which is opaque wherever the footprint holds any thick cloud. RS3 made the mean density right, but it is the wrong quantity to exponentiate. The far deck turned solid white, clear only where no noise in the footprint made cloud: round holes on the coverage field. Offline, a 64-texel footprint: the true deck 55% cloud, the march 73% (white, round holes).
+
+**What changed.**
+
+- **The spread measured from the volume** (`AtmosphereNoiseSpread.h/.cpp/.usf`). Once per volume asset, a compute pass takes, for every mip L, the second moments of mip 0 about mip L read at the same point (trilinear, as the field reads), per channel pair, over a 64³ sample; a readback lands a few frames later. The CPU weighs the pairs by the genus blend's typical weights (the four genera's, each to unit length) into the blended noise's standard deviation per mip (`NoiseSpreadA`–`D`, mips 0–15, in the shadow key) and the correlation length, log2 texels where half the variance is gone. `TR_PrefilterSpread` reads the table once it is in (`NoisePrefilter.z`); until then, and with `r.CloudAtmosphere.NoiseSpreadMeasured 0`, RS3's law. RS3's own path (three nodes) uses the measured spread too.
+- **The unresolved deck** (`Sampling.bUnresolvedCloud`, off by default; Unified Universe turns it on for its planets; `r.CloudAtmosphere.UnresolvedCloud` -1 per actor, 0 off, 1 on everywhere). Where the mips took out spread, `TR_UnresolvedDensity` replaces the density of the mean: the column's transmittance expected over the noise's spread (five-point Gauss-Hermite, the column's profile through its height, one noise read per column: the structure is columnar), a slanted chord counted as `1 + Slant × Across / Correlation` independent cells (`r.CloudAtmosphere.UnresolvedSlant` 0.25, fitted offline), and each step given the share of the column's `-ln T` its own mean density carries, so the steps through the column multiply back to that transmittance and the scattering, which takes out what it puts in, follows it. The share is 1 with no spread: near cloud is the field as before, bit for bit. The march hands the field fair-weather cloud's extinction and the view ray's slant per sample (`UnresolvedBeta`, `UnresolvedRadial`); the bake hands its own extinction (`AbsMax`) and the light ray's slant, so the outer shadow levels, whose texels are wider than a cloud, no longer shadow as if their whole footprint were cloud. Not on the deep deck.
+
+**Offline (a supersampled slab against the march's model, 0–80° from the vertical, 2–96 texel footprints):** cloud seen within 0.01–0.04 of truth everywhere; the mean density's 0.3–0.5 over (0.79 against 0.40 straight down at 96 texels; 0.995 against 0.64 at 80°). Per pixel the error halves (one spread per mip for the whole volume, not each footprint's own: a second-moment mip chain would close the rest).
+
+**Cost:** the measurement once per volume (a fraction of a millisecond, 64³ samples). Per far structure read, ten evaluations of the density's closed form (`TR_StepMeanDensity`) instead of RS3's three, no more fetches; nothing where the spread is under 0.01 (near cloud).
+
+### Test (RS5)
+
+1. Build (a new shader: `AtmosphereNoiseSpread.usf`; new pins in `FTerrestrialFieldParameters`). `r.CloudAtmosphere.UnresolvedCloud 1` in a level of your own (or Unified Universe's planets, on by default there).
+2. Fly out from the deck to 5–50 planet radii: the cloud cover reads grey where it is broken and white where it is solid, with the weather's shapes, no solid white plate and no round holes. `r.CloudAtmosphere.UnresolvedCloud 0`: the old look, for comparison.
+3. Grazing views of the deck from orbit (the limb): cloud thicker toward the limb, as it should be, but not a solid band. `r.CloudAtmosphere.UnresolvedSlant 0` / `1` brackets it.
+4. The ground's cloud shadows seen from orbit: as broken as the cloud above them.
+5. Near the deck and on the ground: no change (A/B with the CVar).
+6. `stat gpu`: the march from orbit with the CVar 0 and 1.

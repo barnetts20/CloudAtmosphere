@@ -678,6 +678,20 @@ struct CLOUDATMOSPHERE_API FAtmosphereSamplingParams
 	 *  per structure read, no more fetches. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, meta = (ClampMin = "0.0", UIMax = "0.5"))
 	float NoisePrefilter = 0.0f;
+
+	/** Stage RS5. Cloud the pixel cannot resolve is drawn by its light, not by
+	 *  its mean density: once a pixel's footprint holds several clouds and the
+	 *  gaps between them, it sees their transmittance averaged, so a half-covered
+	 *  footprint is half clear. Off, the march takes the transmittance of the
+	 *  mean density, which is opaque wherever the footprint holds any thick cloud:
+	 *  far decks turn solid white, clear only in round holes where the coverage
+	 *  is zero. The noise's spread per mip is measured from the structure volume
+	 *  once, on the GPU (a few frames after the first use). Near cloud is
+	 *  unchanged. Cost: ten evaluations of the density's closed form per far
+	 *  structure read, no more fetches. r.CloudAtmosphere.UnresolvedCloud
+	 *  overrides it for every atmosphere. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite)
+	bool bUnresolvedCloud = false;
 };
 
 /** The deep deck beneath the slab (TR_DEEP_DECK). */

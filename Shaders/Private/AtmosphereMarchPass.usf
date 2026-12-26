@@ -58,6 +58,11 @@ float4 CloudGenusCirrus;
 float4 ShadowCascades;
 float4 NoiseStretch;
 float4 NoisePrefilter;   // stage RS3
+float4 NoiseSpreadA;     // stage RS5
+float4 NoiseSpreadB;
+float4 NoiseSpreadC;
+float4 NoiseSpreadD;
+float4 NoiseUnresolved;
 
 // The cloud material.
 float3 CloudScatter;

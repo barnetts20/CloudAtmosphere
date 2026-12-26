@@ -172,6 +172,20 @@ struct TRFieldParams
     float PrefilterSigma;
     float PrefilterMipShift;
 
+	/** Stage RS5: the spread measured from the volume itself, mip by mip (the
+	 *  standard deviation of mip 0 about mip L, entries 0..15 in x y z w order),
+	 *  in place of RS3's law once SpreadMeasured; and the unresolved deck: on,
+	 *  how far a slanted chord's cells count as independent, and the noise's
+	 *  correlation length, log2 texels. */
+    float4 SpreadMipsA;
+    float4 SpreadMipsB;
+    float4 SpreadMipsC;
+    float4 SpreadMipsD;
+    bool SpreadMeasured;
+    bool UnresolvedOn;
+    float UnresolvedSlant;
+    float CorrelationLog2;
+
     float4 GenusStratus;
     float4 GenusStratocumulus;
     float4 GenusCumulus;
@@ -214,6 +228,12 @@ struct TRFieldParams
 	/** A pixel's width at the sample, radians of arc, which picks the noise mip:
 	 *  per sample from the march, per texel from the bake; 0 is mip 0. */
     float PixelFootprint;
+
+	/** Stage RS5, per sample: the cloud's extinction per world unit at density
+	 *  1 (0 leaves the deck as before), and |cos| between the ray (the march's
+	 *  view ray, the bake's light ray) and the local vertical. */
+    float UnresolvedBeta;
+    float UnresolvedRadial;
 };
 
 /** Fills TRFieldParams from the packed pins and derives the rest, the same for
@@ -239,7 +259,11 @@ struct TRFieldParams
  *    DeepMaterial      MaterialDepth * DeepFill, FloorSoftness
  *    NoiseStretch      structure StretchBias, StretchFlatten, detail
  *                      StretchBias, StretchFlatten
- *    NoisePrefilter    stage RS3: the structure noise's spread, its mip shift
+ *    NoisePrefilter    stage RS3: the structure noise's spread, its mip shift;
+ *                      stage RS5: the measured table in use (z)
+ *    NoiseSpread<A-D>  stage RS5: the structure noise's measured spread per mip,
+ *                      mips 0-15
+ *    NoiseUnresolved   stage RS5: on, slant, correlation length (log2 texels)
  *
  *  CoverThreshold arrives apart, read from the coverage pass's texel.
  *
@@ -269,6 +293,11 @@ TRFieldParams TR_BuildField(
 	float4 DeepMaterial,
 	float4 NoiseStretch,
 	float4 NoisePrefilter,
+	float4 NoiseSpreadA,
+	float4 NoiseSpreadB,
+	float4 NoiseSpreadC,
+	float4 NoiseSpreadD,
+	float4 NoiseUnresolved,
 	float CoverThreshold)
 {
     TRFieldParams F;
@@ -344,6 +373,15 @@ TRFieldParams TR_BuildField(
     F.PrefilterSigma = max(NoisePrefilter.x, 0.0f);
     F.PrefilterMipShift = NoisePrefilter.y;
 
+    F.SpreadMipsA = max(NoiseSpreadA, 0.0f);
+    F.SpreadMipsB = max(NoiseSpreadB, 0.0f);
+    F.SpreadMipsC = max(NoiseSpreadC, 0.0f);
+    F.SpreadMipsD = max(NoiseSpreadD, 0.0f);
+    F.SpreadMeasured = NoisePrefilter.z > 0.5f;
+    F.UnresolvedOn = NoiseUnresolved.x > 0.5f;
+    F.UnresolvedSlant = max(NoiseUnresolved.y, 0.0f);
+    F.CorrelationLog2 = NoiseUnresolved.z;
+
     F.Thickness = max(PlanetRadius * HeightScale, 1e-4f);
 
 	// One share for both ends, capped at half so a full column's ramps meet at
@@ -375,6 +413,8 @@ TRFieldParams TR_BuildField(
 
     F.DetailFade = 1.0f;
     F.PixelFootprint = 0.0f;
+    F.UnresolvedBeta = 0.0f;
+    F.UnresolvedRadial = 1.0f;
 
     return F;
 }
@@ -394,6 +434,7 @@ TRFieldParams TR_BuildField(
 	DetailSampling, DetailWarp, \
 	CloudGenusStratus, CloudGenusStratocumulus, CloudGenusCumulus, CloudGenusCirrus, \
 	ShadowCascades, CloudResponse, DeepMaterial, NoiseStretch, NoisePrefilter, \
+	NoiseSpreadA, NoiseSpreadB, NoiseSpreadC, NoiseSpreadD, NoiseUnresolved, \
 	Threshold)
 
 /** The shell's ceiling: 1 below the falloff band, 0 at the atmosphere top,
@@ -1073,6 +1114,26 @@ bool TR_SlabMissed(TRColumn Col, float Height, float HalfStep)
 #endif
 }
 
+/** Stage RS5: entry Index (0-15, a whole number) of the measured spread table,
+ *  selected without indexing the struct, which FXC would spill. */
+float TR_SpreadEntry(TRFieldParams F, float Index)
+{
+    const float4 Row = (Index < 4.0f) ? F.SpreadMipsA
+		: (Index < 8.0f) ? F.SpreadMipsB
+		: (Index < 12.0f) ? F.SpreadMipsC
+		: F.SpreadMipsD;
+
+    const float Lane = Index - 4.0f * floor(Index * 0.25f);
+
+    const float4 Pick = float4(
+		(Lane < 0.5f) ? 1.0f : 0.0f,
+		(abs(Lane - 1.0f) < 0.5f) ? 1.0f : 0.0f,
+		(abs(Lane - 2.0f) < 0.5f) ? 1.0f : 0.0f,
+		(Lane > 2.5f) ? 1.0f : 0.0f);
+
+    return dot(Row, Pick);
+}
+
 /** Stage RS3: the spread (standard deviation) of the structure noise that the
  *  mip at Lod has averaged away. An fBm's octaves halve in amplitude as they
  *  double in frequency, so the spread the mip removes doubles with each mip:
@@ -1082,6 +1143,23 @@ bool TR_SlabMissed(TRColumn Col, float Height, float HalfStep)
  *  prefilter off. */
 float TR_PrefilterSpread(Texture3D Volume, float Lod, TRFieldParams F)
 {
+	// Stage RS5: the volume's own measurement, which the CPU hands over once a
+	// GPU pass has taken it (AtmosphereNoiseSpread.usf), interpolated between
+	// mips. PITFALL: RS3's law spreads a noise's variance evenly from the texel
+	// to the whole volume, but cloud noise holds most of it at its base octave,
+	// so the law missed most of what the middle mips take out and far cloud
+	// still came out as the cloud of the mean noise.
+    BRANCH
+
+    if (F.SpreadMeasured)
+    {
+        const float Mip = clamp(Lod - F.PrefilterMipShift, 0.0f, 15.0f);
+        const float Low = floor(Mip);
+        const float Spread = lerp(TR_SpreadEntry(F, Low), TR_SpreadEntry(F, min(Low + 1.0f, 15.0f)), Mip - Low);
+
+        return (Spread >= 0.01f) ? Spread : 0.0f;
+    }
+
     if (F.PrefilterSigma <= 0.0f)
     {
         return 0.0f;
@@ -1136,6 +1214,96 @@ float TR_StepMeanDensity(
 		: max(TR_SlabDensity(Height, Col.Top, Col.Base, F) - P0, 0.0f);
 
     return (P0 < 1.0f) ? saturate(Gain * Excess) : 0.0f;
+}
+
+/** Stage RS5: five-point Gauss-Hermite in the noise, for a normal spread:
+ *  nodes in units of sqrt(2) spreads, weights summing to 1. */
+static const float TR_UnresolvedNodes[5] = { -2.0201829f, -0.9585725f, 0.0f, 0.9585725f, 2.0201829f };
+static const float TR_UnresolvedWeights[5] = { 0.0112574f, 0.2220759f, 0.5333333f, 0.2220759f, 0.0112574f };
+
+/** Stage RS5: THE LIGHT OF A DECK THE PIXEL CANNOT RESOLVE. Once the footprint
+ *  holds several clouds and the gaps between them, the pixel sees the mean of
+ *  their TRANSMITTANCE: half covered by opaque cloud is half clear. The march
+ *  multiplies exp(-density * step) and so takes the transmittance of the mean
+ *  density, which is opaque wherever the footprint holds any thick cloud: far
+ *  decks turned solid white, clear only where no noise in the footprint made
+ *  cloud (round holes on the coverage field). PITFALL: RS3's prefilter fixed
+ *  the mean density, which is still the wrong quantity to exponentiate.
+ *
+ *  The column's transmittance, the clouds stacked through its height (one
+ *  noise read per column: the structure is columnar), expected over the noise
+ *  the mip averaged away, a normal spread about the read value at five nodes.
+ *  A chord slanted across the deck crosses 1 + Slant * Across / Correlation
+ *  cells, each its own draw. Every step then takes the share of the column's
+ *  -ln T its own mean density carries: the steps through the column multiply
+ *  back to that transmittance, and the scattering, which takes out what it
+ *  puts in, follows it. The share is 1 with no spread, so near cloud is the
+ *  field as before. Measured offline against a supersampled slab: cloud seen
+ *  within 0.01-0.04 of truth at 0-80 degrees and 2-96 texel footprints, where
+ *  the mean density was 0.3-0.5 over. Closed forms only: ten evaluations of
+ *  TR_StepMeanDensity, no fetches, and only where the mips took out spread. */
+float TR_UnresolvedDensity(
+	float NoiseRead,
+	float NoiseSpread,
+	float NoiseTexelWorld,
+	float Profile,
+	float PeakSlab,
+	float Threshold,
+	float Coverage,
+	float DetailErode,
+	float Height,
+	float HalfStep,
+	TRColumn Col,
+	float2 Ramps,
+	TRFieldParams F)
+{
+	// The column: its middle, half its height and its profile's peak.
+    const float ColumnHalf = 0.5f * max(Col.Top - Col.Base, 0.0f);
+    const float ColumnMid = 0.5f * (Col.Top + Col.Base);
+    const float ColumnPeak = TR_SlabDensity(
+		clamp(ColumnMid, Col.Base + Ramps.y, Col.Top - Ramps.x), Col.Top, Col.Base, F);
+
+	// The ray's chord through it, held to the grazing chord across the shell
+	// between its base and top, and how far that chord runs across the deck.
+    const float Depth = 2.0f * ColumnHalf * F.Thickness;
+    const float RadiusBase = F.PlanetRadius + Col.Base * F.Thickness;
+    const float RadiusTop = F.PlanetRadius + Col.Top * F.Thickness;
+    const float Graze = 2.0f * sqrt(max(RadiusTop * RadiusTop - RadiusBase * RadiusBase, 0.0f));
+    const float Radial = clamp(F.UnresolvedRadial, Depth / max(Graze, 1e-6f), 1.0f);
+    const float Chord = Depth / max(Radial, 1e-6f);
+    const float Across = Chord * sqrt(saturate(1.0f - Radial * Radial));
+
+    const float Correlation = exp2(F.CorrelationLog2) * NoiseTexelWorld;
+    const float Cells = 1.0f + F.UnresolvedSlant * Across / max(Correlation, 1e-6f);
+
+    float ColumnT = 0.0f;
+    float ColumnMean = 0.0f;
+    float StepMean = 0.0f;
+
+    UNROLL
+
+    for (int k = 0; k < 5; k++)
+    {
+        const float Noise = NoiseRead + 1.4142136f * NoiseSpread * TR_UnresolvedNodes[k];
+        const float Erode = saturate(1.0f + Col.Erosion * (Noise - 1.0f));
+
+        const float StepDensity = TR_StepMeanDensity(Profile * Erode, PeakSlab, Threshold, Coverage,
+			DetailErode, Height, HalfStep, Col, Ramps, F);
+
+        const float ColumnDensity = TR_StepMeanDensity(ColumnPeak * Erode, ColumnPeak, Threshold, Coverage,
+			DetailErode, ColumnMid, ColumnHalf, Col, Ramps, F);
+
+        ColumnT += TR_UnresolvedWeights[k] * exp(-F.UnresolvedBeta * ColumnDensity * Chord / Cells);
+        ColumnMean += TR_UnresolvedWeights[k] * ColumnDensity;
+        StepMean += TR_UnresolvedWeights[k] * StepDensity;
+    }
+
+	// No more than the mean density's own depth (Jensen; the min is for the
+	// float's sake).
+    const float ColumnTau = -Cells * log(max(ColumnT, 1e-30f));
+    const float MeanTau = F.UnresolvedBeta * ColumnMean * Chord;
+
+    return (MeanTau > 1e-4f) ? StepMean * min(ColumnTau / MeanTau, 1.0f) : StepMean;
 }
 
 /** Density inside a column's slab, past TR_SlabMissed. N is the spun
@@ -1233,9 +1401,11 @@ float4 TR_DensityInColumn(
 
     float Shape = Profile;
 
-	// Stage RS3: the structure noise as read and the spread its mip took out.
+	// Stage RS3: the structure noise as read and the spread its mip took out;
+	// stage RS5: a texel of it in world units, at this height's frequency.
     float NoiseRead = 0.0f;
     float NoiseSpread = 0.0f;
+    float NoiseTexelWorld = 0.0f;
 
 #if TR_DEEP_DECK
 	// The floor reads the same noise, wherever a step reaches its band: from
@@ -1289,6 +1459,16 @@ float4 TR_DensityInColumn(
 
         NoiseRead = Noise;
         NoiseSpread = TR_PrefilterSpread(StructureVolume, StructureLod, F);
+
+        BRANCH
+
+        if (NoiseSpread > 0.0f && F.UnresolvedOn)
+        {
+            uint Width, VolumeHeight, Depth, Levels;
+            StructureVolume.GetDimensions(0, Width, VolumeHeight, Depth, Levels);
+
+            NoiseTexelWorld = F.PlanetRadius / max(abs(UVWScale) * float(Width), 1e-6f);
+        }
     }
 
 	// A THRESHOLD ON THE SHAPE, then coverage as a scale. Erosion sets the
@@ -1316,11 +1496,20 @@ float4 TR_DensityInColumn(
     float ShapeLow = Shape;
     float ShapeHigh = Shape;
 
+	// Stage RS5: the unresolved deck's light (TR_UnresolvedDensity), where the
+	// mips took out spread and the caller gave the cloud's extinction. Its
+	// outermost nodes gate the detail.
+#if TR_DEEP_DECK
+    const bool bUnresolved = false;
+#else
+    const bool bUnresolved = bSpread && F.UnresolvedOn && F.UnresolvedBeta > 0.0f && NoiseTexelWorld > 0.0f;
+#endif
+
     BRANCH
 
     if (bSpread)
     {
-        const float Node = 1.7320508f * NoiseSpread;
+        const float Node = (bUnresolved ? 2.8569700f : 1.7320508f) * NoiseSpread;
 
         ShapeLow = Profile * saturate(1.0f + Col.Erosion * (NoiseRead - Node - 1.0f));
         ShapeHigh = Profile * saturate(1.0f + Col.Erosion * (NoiseRead + Node - 1.0f));
@@ -1415,16 +1604,27 @@ float4 TR_DensityInColumn(
 	// and density slides with the step lattice.
     if (Density > 0.0f)
     {
-        Density = TR_StepMeanDensity(Shape, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F);
-
-		// Stage RS3: the nodes' means with theirs.
         BRANCH
 
-        if (bSpread)
+        if (bUnresolved)
         {
-            Density = (4.0f * Density
-				+ TR_StepMeanDensity(ShapeLow, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F)
-				+ TR_StepMeanDensity(ShapeHigh, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F)) / 6.0f;
+			// Stage RS5: the footprint's light, not the light of its mean.
+            Density = TR_UnresolvedDensity(NoiseRead, NoiseSpread, NoiseTexelWorld, Profile, PeakSlab,
+				Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F);
+        }
+        else
+        {
+            Density = TR_StepMeanDensity(Shape, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F);
+
+			// Stage RS3: the nodes' means with theirs.
+            BRANCH
+
+            if (bSpread)
+            {
+                Density = (4.0f * Density
+					+ TR_StepMeanDensity(ShapeLow, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F)
+					+ TR_StepMeanDensity(ShapeHigh, PeakSlab, Threshold, Coverage, DetailErode, Height, HalfStep, Col, Ramps, F)) / 6.0f;
+            }
         }
     }
 

@@ -10,6 +10,7 @@
 #include "Engine/VolumeTexture.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "Engine/TextureRenderTarget2DArray.h"
+#include "AtmosphereNoiseSpread.h"
 #include "AtmosphereTransmittance.h"
 #include "AtmosphereViewExtension.h"
 #include "Engine/Texture2D.h"
@@ -575,6 +576,26 @@ static TAutoConsoleVariable<float> CVarNoisePrefilterMipShift(
     TEXT("-1 a mip finer (the prefilter starts nearer the camera), +1 a mip coarser. Default 0."),
     ECVF_Default);
 
+// Stage RS5: the unresolved deck (TerrestrialDeck.ush, TR_UnresolvedDensity) and
+// the measured spread it and RS3 read (AtmosphereNoiseSpread.h).
+static TAutoConsoleVariable<int32> CVarUnresolvedCloud(
+    TEXT("r.CloudAtmosphere.UnresolvedCloud"), -1,
+    TEXT("Stage RS5. Far cloud by its light (the footprint's transmittance averaged), not by its mean density: ")
+    TEXT("-1 (default) each atmosphere's Sampling.bUnresolvedCloud, 0 off everywhere (far decks solid white with round holes), 1 on everywhere."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<float> CVarUnresolvedSlant(
+    TEXT("r.CloudAtmosphere.UnresolvedSlant"), 0.25f,
+    TEXT("Stage RS5. How far a slanted view or light chord across the deck counts as crossing independent clouds: ")
+    TEXT("0 every chord one column (grazing views thinner), 1 a new cloud every correlation length. Default 0.25 (fitted offline)."),
+    ECVF_Default);
+
+static TAutoConsoleVariable<int32> CVarNoiseSpreadMeasured(
+    TEXT("r.CloudAtmosphere.NoiseSpreadMeasured"), 1,
+    TEXT("Stage RS5. 1 (default): the structure noise's spread per mip measured from the volume on the GPU (once); ")
+    TEXT("0: RS3's law from Sampling.NoisePrefilter. r.CloudAtmosphere.NoisePrefilterScale scales either."),
+    ECVF_Default);
+
 /** The active model's field: TR_BuildField's packed pins, in its layout, and
  *  its extinction. ONE PACKER FOR THE MARCH AND THE BAKE, so the two cannot
  *  pack differently. The pins are grouped by the shader's needs, not the
@@ -643,10 +664,48 @@ static FTerrestrialFieldParameters PackCloudField(const APlanetAtmosphereActor& 
         Detail.FlowInherit, Detail.BillowHeight, Detail.FadeNear, FMath::Max(Detail.FadeFar - Detail.FadeNear, 0.0f));
     Out.NoiseStretch = FVector4f(Structure.StretchBias, Structure.StretchFlatten, Detail.StretchBias, Detail.StretchFlatten);
 
-    // Stage RS3: the structure noise's spread its mips take out.
+    // Stage RS3: the structure noise's spread its mips take out. Stage RS5: the
+    // unresolved deck, and the spread measured from the volume itself, which
+    // replaces RS3's law once its readback has landed (NoisePrefilter.z).
+    const int32 UnresolvedSetting = CVarUnresolvedCloud.GetValueOnGameThread();
+    const bool bUnresolved = (UnresolvedSetting < 0) ? A.Sampling.bUnresolvedCloud : (UnresolvedSetting > 0);
+    const float SpreadScale = FMath::Max(CVarNoisePrefilterScale.GetValueOnGameThread(), 0.0f);
+
+    FCloudNoiseSpread Spread;
+
+    if ((bUnresolved || A.Sampling.NoisePrefilter > 0.0f) && CVarNoiseSpreadMeasured.GetValueOnGameThread() != 0 && Structure.Volume)
+    {
+        // The genus blend's typical weights: the four genera's, each to unit length.
+        const auto UnitWeights = [](const FLinearColor& C)
+        {
+            const FVector4f V(C.R, C.G, C.B, C.A);
+            const float Length = FMath::Sqrt(V.X * V.X + V.Y * V.Y + V.Z * V.Z + V.W * V.W);
+            return (Length > 1e-6f) ? V / Length : FVector4f(0.0f, 0.0f, 0.0f, 0.0f);
+        };
+
+        const FVector4f Weights = UnitWeights(Type.Genus.Stratus) + UnitWeights(Type.Genus.Stratocumulus)
+            + UnitWeights(Type.Genus.Cumulus) + UnitWeights(Type.Genus.Cirrus);
+
+        Spread = CloudNoiseSpread::Get(Structure.Volume.Get(), Weights);
+    }
+
     Out.NoisePrefilter = FVector4f(
-        FMath::Max(A.Sampling.NoisePrefilter, 0.0f) * FMath::Max(CVarNoisePrefilterScale.GetValueOnGameThread(), 0.0f),
-        CVarNoisePrefilterMipShift.GetValueOnGameThread(), 0.0f, 0.0f);
+        FMath::Max(A.Sampling.NoisePrefilter, 0.0f) * SpreadScale,
+        CVarNoisePrefilterMipShift.GetValueOnGameThread(), Spread.bValid ? 1.0f : 0.0f, 0.0f);
+
+    const auto SpreadRow = [&Spread, SpreadScale](int32 First)
+    {
+        return FVector4f(Spread.StdPerMip[First], Spread.StdPerMip[First + 1],
+            Spread.StdPerMip[First + 2], Spread.StdPerMip[First + 3]) * SpreadScale;
+    };
+
+    Out.NoiseSpreadA = SpreadRow(0);
+    Out.NoiseSpreadB = SpreadRow(4);
+    Out.NoiseSpreadC = SpreadRow(8);
+    Out.NoiseSpreadD = SpreadRow(12);
+
+    Out.NoiseUnresolved = FVector4f(bUnresolved ? 1.0f : 0.0f,
+        FMath::Max(CVarUnresolvedSlant.GetValueOnGameThread(), 0.0f), Spread.CorrelationLog2, 0.0f);
 
     Out.CloudGenusStratus = ToVector4(Type.Genus.Stratus);
     Out.CloudGenusStratocumulus = ToVector4(Type.Genus.Stratocumulus);
@@ -690,6 +749,7 @@ static uint32 MakeShadowFieldKey(const FTerrestrialFieldParameters& F, float Pla
         F.CloudGenusStratus, F.CloudGenusStratocumulus, F.CloudGenusCumulus, F.CloudGenusCirrus,
         F.ShadowCascades, F.CloudResponse, F.CloudExtinction, F.StormExtinction, F.DeepExtinction, F.DeepMaterial,
         F.NoiseStretch, F.NoisePrefilter,
+        F.NoiseSpreadA, F.NoiseSpreadB, F.NoiseSpreadC, F.NoiseSpreadD, F.NoiseUnresolved,
         FVector4f(F.CloudMotion.Z, F.CloudOpticalDepth, PlanetRadius, HeightScale) };
 
     return FCrc::MemCrc32(Pins, sizeof(Pins));

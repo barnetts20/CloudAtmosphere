@@ -1,0 +1,99 @@
+#include "/Engine/Public/Platform.ush"
+#include "/Engine/Private/Common.ush"
+
+// Stage RS5: how much of a cloud noise volume each of its mips averages away.
+//
+// For every mip L, the second moments of mip 0's texels about mip L read at
+// the same point (trilinear, as the field reads it): the variance the read at
+// mip L no longer shows, which the field takes back out of its density as a
+// spread about the value it read (TR_PrefilterSpread, TR_UnresolvedDensity).
+// Per channel pair (ten: xx xy xz xw yy yz yw zz zw ww), so the CPU can weigh
+// them by the genus blend; the green channel's sign flipped, as
+// TR_StructureChannels inverts it.
+//
+// One pass, run once per volume (AtmosphereNoiseSpread.cpp): a sample every
+// SpreadStride texels per axis, each group's sum reduced in groupshared memory
+// and added in fixed point (SpreadScale) to SpreadSums[Mip * 10 + Pair].
+//
+// PITFALL: the field's spread is the variance a mip takes out, not the noise's
+// whole variance scaled by a law: cloud noise holds most of its variance at its
+// base octave, so the middle mips take out far more than an even spectrum
+// would (RS3's law), and the far deck read as the cloud of the mean noise.
+
+#define SPREAD_GROUP 64
+#define SPREAD_PAIRS 10
+
+Texture3D SpreadVolume;
+SamplerState SpreadSampler;
+
+/** Mip 0's size in xyz, the volume's mip count in w. */
+uint4 SpreadSize;
+uint SpreadStride;
+float SpreadScale;
+
+RWBuffer<int> SpreadSums;
+
+groupshared float SpreadShared[SPREAD_GROUP][SPREAD_PAIRS];
+
+[numthreads(4, 4, 4)]
+void MainNoiseSpreadCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint GroupIndex : SV_GroupIndex)
+{
+    const uint3 Texel = DispatchThreadId * SpreadStride;
+    const bool bInside = all(Texel < SpreadSize.xyz);
+    const uint3 Clamped = min(Texel, SpreadSize.xyz - 1u);
+
+    const float3 UVW = (float3(Clamped) + 0.5f) / float3(SpreadSize.xyz);
+    const float4 Fine = SpreadVolume.Load(int4(int3(Clamped), 0));
+
+    LOOP
+
+    for (uint Mip = 1u; Mip < min(SpreadSize.w, 16u); Mip++)
+    {
+        float4 R = Fine - SpreadVolume.SampleLevel(SpreadSampler, UVW, float(Mip));
+
+        R.y = -R.y;
+        R = bInside ? R : float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+        SpreadShared[GroupIndex][0] = R.x * R.x;
+        SpreadShared[GroupIndex][1] = R.x * R.y;
+        SpreadShared[GroupIndex][2] = R.x * R.z;
+        SpreadShared[GroupIndex][3] = R.x * R.w;
+        SpreadShared[GroupIndex][4] = R.y * R.y;
+        SpreadShared[GroupIndex][5] = R.y * R.z;
+        SpreadShared[GroupIndex][6] = R.y * R.w;
+        SpreadShared[GroupIndex][7] = R.z * R.z;
+        SpreadShared[GroupIndex][8] = R.z * R.w;
+        SpreadShared[GroupIndex][9] = R.w * R.w;
+
+        GroupMemoryBarrierWithGroupSync();
+
+        UNROLL
+
+        for (uint Half = SPREAD_GROUP / 2u; Half > 0u; Half >>= 1u)
+        {
+            if (GroupIndex < Half)
+            {
+                UNROLL
+
+                for (uint Pair = 0u; Pair < SPREAD_PAIRS; Pair++)
+                {
+                    SpreadShared[GroupIndex][Pair] += SpreadShared[GroupIndex + Half][Pair];
+                }
+            }
+
+            GroupMemoryBarrierWithGroupSync();
+        }
+
+        if (GroupIndex < SPREAD_PAIRS)
+        {
+            int Ignored;
+            InterlockedAdd(SpreadSums[Mip * SPREAD_PAIRS + GroupIndex],
+				int(round(SpreadShared[0][GroupIndex] * SpreadScale)), Ignored);
+        }
+
+		// Thread 0's sums are read above before the next mip writes them.
+        GroupMemoryBarrierWithGroupSync();
+    }
+}

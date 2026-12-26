@@ -578,6 +578,13 @@ float4 Atmo_MainMarchDepth(
 
     const AtmoLightConstants LightConstants = Atmo_LightConstants(ShadowMap, ShadowCameras, P);
 
+	// Stage RS5: fair-weather cloud's extinction per world unit at density 1,
+	// for the field's unresolved deck (TR_UnresolvedDensity). Only its scale
+	// matters there, and only for thin cloud: an opaque footprint's light is
+	// its cover alone.
+    const float UnresolvedBeta = dot(P.Atmo.cloudParams.cloudScatBeta
+		* Field_Extinction(float4(1.0f, 0.0f, 0.0f, 0.0f), P.Scatter), (1.0f / 3.0f).xxx);
+
 	// Where the previous segment's last step ended, which may be past its end;
 	// the atmosphere entry before the first, so no step starts outside it.
     float CarryPos = Segments[0].x;
@@ -739,6 +746,10 @@ float4 Atmo_MainMarchDepth(
                     const float RadialRate = abs(dot(LocalDir, LocalUp));
                     const float StepHalfHeight = RadialRate * CurrentStep * 0.5f / P.Field.Thickness;
 
+					// Stage RS5: the cloud's extinction and the view ray's slant.
+                    P.Field.UnresolvedBeta = UnresolvedBeta;
+                    P.Field.UnresolvedRadial = RadialRate;
+
                     BRANCH
 
                     if (Taps <= 1)
@@ -779,6 +790,8 @@ float4 Atmo_MainMarchDepth(
 								StepFootprint * TapLength * InvPlanetRadius);
 
                             const float TapRadial = abs(dot(LocalDir, TapLocal / TapRadius));
+
+                            P.Field.UnresolvedRadial = TapRadial;
 
                             const float4 Tap = Field_Sample(FIELD_TEXTURE_ARGS, TapLocal,
 								TapRadial * TapLength * 0.5f / P.Field.Thickness, P.Field);

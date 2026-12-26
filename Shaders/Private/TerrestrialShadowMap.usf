@@ -69,6 +69,11 @@ float4 ShadowCascades;
 float4 CloudResponse;
 float4 NoiseStretch;
 float4 NoisePrefilter;   // stage RS3
+float4 NoiseSpreadA;     // stage RS5
+float4 NoiseSpreadB;
+float4 NoiseSpreadC;
+float4 NoiseSpreadD;
+float4 NoiseUnresolved;
 
 /** First cascade that samples the detail volume. Coarser levels take the
  *  detail layer's mean erosion without a fetch: their texels span more than a
@@ -125,6 +130,13 @@ float TRShadow_Sigma(
 	// view march uses for a pixel.
     F.PixelFootprint = 0.5f * TexelWorld * max(length(BasisU), length(BasisV))
 		/ max(length(Pos), 1e-4f);
+
+	// Stage RS5: the unresolved deck along the light, as the march takes it
+	// along the view: the extinction per world unit the fold uses, and the
+	// light ray's slant at this point. Without it the outer levels' texels,
+	// each wider than a cloud, shadow as if their whole footprint were cloud.
+    F.UnresolvedBeta = AbsMax;
+    F.UnresolvedRadial = abs(dot(ShadowLightDir, Pos / max(length(Pos), 1e-4f)));
 
     float Density = 0.0f;
 

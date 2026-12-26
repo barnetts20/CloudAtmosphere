@@ -58,6 +58,15 @@ SHADER_PARAMETER(FVector4f, NoiseStretch)
 // NoisePrefilter times r.CloudAtmosphere.NoisePrefilterScale) and the shift of
 // the mip where it is all gone (r.CloudAtmosphere.NoisePrefilterMipShift).
 SHADER_PARAMETER(FVector4f, NoisePrefilter)
+
+// Stage RS5: the structure noise's spread measured from the volume, mips 0-15
+// (AtmosphereNoiseSpread.h; NoisePrefilter.z says whether it is in use), and
+// the unresolved deck: on, slant, the noise's correlation length (log2 texels).
+SHADER_PARAMETER(FVector4f, NoiseSpreadA)
+SHADER_PARAMETER(FVector4f, NoiseSpreadB)
+SHADER_PARAMETER(FVector4f, NoiseSpreadC)
+SHADER_PARAMETER(FVector4f, NoiseSpreadD)
+SHADER_PARAMETER(FVector4f, NoiseUnresolved)
 SHADER_PARAMETER(float, CloudOpticalDepth)
 
 END_SHADER_PARAMETER_STRUCT()
